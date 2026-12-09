@@ -214,106 +214,156 @@ class TestSolarEngine(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-class TestStepClock(unittest.TestCase):
-    """Standard-length seconds; one step per day, at true midnight."""
+class TestScaledClock(unittest.TestCase):
+    """Each true day is scaled to exactly 24 h: continuous, monotonic, no steps."""
 
-    def tc(self, sec, place=NYC, nsec=0):
+    NS = td.NS
+
+    def tc(self, t_ns, place=NYC):
         lat, lon, name = place
-        return td.true_clock(sec, nsec, lat, lon, ZoneInfo(name))
+        return td.true_clock(t_ns // self.NS, t_ns % self.NS, lat, lon, ZoneInfo(name))
+
+    def total_ns(self, tt):
+        n = tt.naive
+        return (n.hour * 3600 + n.minute * 60 + n.second) * self.NS + tt.nsec
 
     def hms(self, tt):
         n = tt.naive
-        return "%02d:%02d:%02d" % (n.hour, n.minute, n.second)
+        return "%02d:%02d:%02d.%09d" % (n.hour, n.minute, n.second, tt.nsec)
 
-    def test_midnight_reads_exactly_zero_and_is_sunset_sunrise_midpoint(self):
+    def cycle(self, sec, place=NYC):
+        return td.find_cycle(sec * self.NS, place[0], place[1])
+
+    def test_midnight_is_the_sunset_sunrise_midpoint_and_reads_exactly_zero(self):
         lat, lon, _ = NYC
         k0 = int(dt.datetime(2026, 12, 6, tzinfo=dt.timezone.utc).timestamp() // DAY)
         a, b = td.solar_day(k0, lat, lon), td.solar_day(k0 + 1, lat, lon)
         mid = (a["set"] + b["rise"]) / 2
-        tt = self.tc(td.find_cycle(int(mid) + 5, lat, lon)[0] + 1)
-        self.assertEqual(tt.start, td._round_sec(mid))
-        self.assertEqual(self.hms(self.tc(tt.start)), "00:00:00")
-        self.assertEqual(self.hms(self.tc(tt.start + 1)), "00:00:01")
+        start, end, _, _ = td.find_cycle(int(mid * self.NS) + 5 * self.NS, lat, lon)
+        self.assertLess(abs(start / self.NS - mid), 1e-5)
+        self.assertEqual(self.hms(self.tc(start)), "00:00:00.000000000")
+        self.assertEqual(self.hms(self.tc(start - 1)), "23:59:59.999999999")
+        self.assertEqual(self.hms(self.tc(end - 1)), "23:59:59.999999999")
+        self.assertEqual(self.hms(self.tc(end)), "00:00:00.000000000")
 
-    def test_seconds_have_standard_length_inside_a_day(self):
-        base = self.tc(1796652872).start
-        for off in (10, 3600, 40000, 80000):
-            a, b = self.tc(base + off), self.tc(base + off + 1000)
-            self.assertEqual((b.naive - a.naive).total_seconds(), 1000)
-
-    def test_offset_is_constant_within_a_day_and_is_the_step_between_days(self):
-        start = self.tc(1796652872).start
-        offs = {self.tc(start + s).civil_offset for s in range(0, 86000, 600)}
-        self.assertEqual(len(offs), 1)
-
-    def test_daily_step_is_small_all_year(self):
-        lat, lon, name = NYC
-        tz = ZoneInfo(name)
-        t = int(dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc).timestamp())
+    def test_the_clock_is_continuous_across_midnight(self):
+        """1 ms of real time is ~1 ms of true time on both sides of the boundary and across it."""
+        end = self.cycle(1796652872)[1]
+        prev = None
         worst = 0
-        cur = td.find_cycle(t, lat, lon)
-        for _ in range(364):
-            nxt = td.find_cycle(cur[1], lat, lon)
-            worst = max(worst, abs((cur[1] - cur[0]) - DAY))
-            cur = nxt
-        self.assertLess(worst, 90, "a true day was %d s from 24 h" % worst)
+        for k in range(-3000, 3000):
+            tot = self.total_ns(self.tc(end + k * 10 ** 6))
+            if prev is not None:
+                worst = max(worst, abs((tot - prev) % td.NS_DAY - 10 ** 6))
+            prev = tot
+        self.assertLess(worst, 2000, "a 1 ms step changed the clock by %d ns too much" % worst)
 
-    def test_step_at_midnight_matches_cycle_length(self):
+    def test_never_repeats_or_skips_at_midnight_for_a_once_per_second_sampler(self):
+        """Midnights are kept at nanosecond precision, so whole-second samples have no
+        special phase at midnight: a skipped 23:59:59 / repeated 00:00:00 is a ~0.03%
+        chance per midnight rather than a certainty on every short/long day."""
         lat, lon, _ = NYC
-        t0 = 1796652872
-        s, e, _, _ = td.find_cycle(t0, lat, lon)
-        before, after = self.tc(e - 1), self.tc(e)
-        self.assertEqual(self.hms(after), "00:00:00")
-        if e - s < DAY:      # short day: reading skips ahead to 00:00:00
-            self.assertEqual(before.naive.date() + dt.timedelta(days=1), after.naive.date())
-            self.assertTrue(self.hms(before) > "23:59:00")
-        else:                # long day: surplus seconds show as 00:00:0x, then re-anchor
-            self.assertEqual(before.naive.date(), after.naive.date())
-            self.assertEqual(self.hms(before), "00:00:%02d" % (e - s - DAY - 1))
+        t = int(dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc).timestamp())
+        cur = td.find_cycle(t * self.NS, lat, lon)
+        bad = 0
+        for _ in range(364):
+            sec = cur[1] // self.NS
+            seq = [self.tc((sec + k) * self.NS) for k in range(-2, 4)]
+            labels = [(x.naive.hour, x.naive.minute, x.naive.second) for x in seq]
+            skipped = (23, 59, 59) not in labels
+            repeated = labels.count((0, 0, 0)) > 1
+            bad += bool(skipped or repeated)
+            cur = td.find_cycle(cur[1], lat, lon)
+        self.assertLessEqual(bad, 1)
+
+    def test_a_true_second_is_the_day_length_over_86400_real_seconds(self):
+        for sec in (1796652872, 1783000000, 1770000000, 1790000000):
+            start, end, _, _ = self.cycle(sec)
+            a = self.tc(start + 1000 * self.NS)
+            b = self.tc(start + 5000 * self.NS)
+            want = 4000 * self.NS * td.NS_DAY / (end - start)
+            got = self.total_ns(b) - self.total_ns(a)
+            self.assertLess(abs(got - want) / want, 1e-9)
+
+    def test_each_true_day_is_exactly_24_hours_on_the_clock(self):
+        lat, lon, _ = NYC
+        t = int(dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc).timestamp())
+        cur = td.find_cycle(t * self.NS, lat, lon)
+        for _ in range(30):
+            self.assertEqual(self.total_ns(self.tc(cur[0])), 0)
+            self.assertEqual(self.total_ns(self.tc(cur[1] - 1)), td.NS_DAY - 1)
+            cur = td.find_cycle(cur[1], lat, lon)
+
+    def test_clock_is_monotonic_through_a_whole_day_and_the_next_midnight(self):
+        start, end, _, _ = self.cycle(1796652872)
+        prev = -1
+        wraps = 0
+        for i in range(0, end - start + 60 * self.NS, 37 * self.NS + 12345):
+            tot = self.total_ns(self.tc(start + i))
+            if tot < prev:
+                wraps += 1
+            prev = tot
+        self.assertEqual(wraps, 1)            # exactly one wrap: at the next true midnight
+
+    def test_offset_drifts_smoothly_and_has_no_step_at_midnight(self):
+        start, end, _, _ = self.cycle(1796652872)
+        length = (end - start) / self.NS
+        drift = DAY - length                   # how far the offset moves over the day
+        base = self.tc(start).civil_offset
+        for frac in (0.1, 0.25, 0.5, 0.75, 0.99):
+            t = start + int(frac * (end - start))
+            want = base + drift * frac
+            self.assertAlmostEqual(self.tc(t).civil_offset, want, delta=0.01)
+        # across the midnight itself the offset is continuous (the old step is gone)
+        before, after = self.tc(end - 10 ** 6).civil_offset, self.tc(end + 10 ** 6).civil_offset
+        self.assertAlmostEqual(before, after, delta=0.01)
+
+    def test_cycles_stay_within_90_seconds_of_24_hours_all_year(self):
+        lat, lon, _ = NYC
+        t = int(dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc).timestamp())
+        cur = td.find_cycle(t * self.NS, lat, lon)
+        worst = 0
+        for _ in range(364):
+            worst = max(worst, abs((cur[1] - cur[0]) / self.NS - DAY))
+            cur = td.find_cycle(cur[1], lat, lon)
+        self.assertLess(worst, 90)
+
+    def test_date_changes_exactly_at_true_midnight(self):
+        start, end, _, _ = self.cycle(1796652872)
+        before, after = self.tc(end - 1), self.tc(end)
+        self.assertEqual(after.naive.date(), before.naive.date() + dt.timedelta(days=1))
+        self.assertEqual(self.hms(after), "00:00:00.000000000")
+        changes = 0
+        for k in range(-20, 21):                 # +/- 2 s in 100 ms steps
+            a, b = self.tc(end + k * 10 ** 8), self.tc(end + (k + 1) * 10 ** 8)
+            if a.naive.date() != b.naive.date():
+                changes += 1
+        self.assertEqual(changes, 1)
 
     def test_each_date_appears_once_in_order_all_year_including_dst(self):
-        tz = ZoneInfo(NYC[2])
         t = int(dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc).timestamp())
         dates = []
         for i in range(366 * 24):
-            d = self.tc(t + i * 3600).naive.date()
+            d = self.tc((t + i * 3600) * self.NS).naive.date()
             if not dates or dates[-1] != d:
                 dates.append(d)
         for a, b in zip(dates, dates[1:]):
             self.assertEqual((b - a).days, 1, "%s -> %s" % (a, b))
         self.assertGreaterEqual(len(dates), 365)
 
-    def test_date_changes_only_when_the_clock_wraps_to_midnight(self):
-        """The date can only change at the instant the true clock reads 00:00:00,
-        and true midnight itself always reads 00:00:00 on the new date."""
-        lat, lon, _ = NYC
-        t = 1796652872
-        s, e, _, _ = td.find_cycle(t, lat, lon)
-        for edge in (s, e):
-            self.assertEqual(self.hms(self.tc(edge)), "00:00:00")
-        changes = 0
-        for sec in range(s - 200, e + 200):
-            a, b = self.tc(sec), self.tc(sec + 1)
-            if a.naive.date() != b.naive.date():
-                changes += 1
-                self.assertEqual(self.hms(b), "00:00:00", "date changed mid-day at %d" % sec)
-                self.assertEqual(b.naive.date(), a.naive.date() + dt.timedelta(days=1))
-        self.assertEqual(changes, 2)          # exactly one rollover per true midnight
-
     def test_date_roll_is_near_true_midnight_not_civil_midnight(self):
         lat, lon, name = NYC
-        s, e, _, _ = td.find_cycle(1796652872, lat, lon)
-        civil = dt.datetime.fromtimestamp(s, ZoneInfo(name))
+        start, end, _, _ = self.cycle(1796652872)
+        civil = dt.datetime.fromtimestamp(start / self.NS, ZoneInfo(name))
         self.assertGreaterEqual(civil.hour * 60 + civil.minute, 23 * 60)   # winter NYC: before civil midnight
-        self.assertEqual(self.tc(s + 60).naive.date(), self.tc(s).naive.date())
-        self.assertEqual(civil.date() + dt.timedelta(days=1), self.tc(s).naive.date())
+        self.assertEqual(civil.date() + dt.timedelta(days=1), self.tc(start).naive.date())
 
     def test_works_in_the_southern_hemisphere_and_across_the_date_line(self):
         for place in (SYDNEY, (-17.7, 179.0, "Pacific/Fiji"), (51.9, -179.0, "America/Adak")):
-            t = 1796652872
-            s, e, _, _ = td.find_cycle(t, place[0], place[1])
-            self.assertLess(abs((e - s) - DAY), 120)
-            self.assertEqual(self.hms(self.tc(s, place)), "00:00:00")
+            start, end, _, _ = self.cycle(1796652872, place)
+            self.assertLess(abs((end - start) / self.NS - DAY), 120)
+            self.assertEqual(self.hms(self.tc(start, place)), "00:00:00.000000000")
+            self.assertEqual(self.total_ns(self.tc(end - 1, place)), td.NS_DAY - 1)
 
     def test_offset_formatting(self):
         self.assertEqual(td.format_offset(26 * 60), "+0:26")
@@ -321,38 +371,51 @@ class TestStepClock(unittest.TestCase):
         self.assertEqual(td.format_offset(3600 + 5 * 60), "+1:05")
         self.assertEqual(td.format_offset(-29), "+0:00")
         self.assertEqual(td.format_offset(0), "+0:00")
+        self.assertEqual(td.format_offset_hms(12 * 60 + 30.4), "+0:12:30")
+        self.assertEqual(td.format_offset_hms(-0.4), "+0:00:00")
 
 
 class TestPolar(unittest.TestCase):
+    NS = td.NS
+
     def lowest_sun(self, t, lat, lon):
-        best = min(range(int(t) - 1800, int(t) + 1800, 10), key=lambda x: aa_altitude(x, lat, lon))
-        return best
+        return min(range(int(t) - 1800, int(t) + 1800, 10), key=lambda x: aa_altitude(x, lat, lon))
 
     def test_polar_midnight_is_solar_antitransit(self):
         lat, lon, _ = TROMSO
         for (y, m, d) in ((2026, 12, 21), (2026, 6, 21), (2026, 1, 5), (2026, 7, 10)):
             t = int(dt.datetime(y, m, d, 12, tzinfo=dt.timezone.utc).timestamp())
-            s, e, fs, fe = td.find_cycle(t, lat, lon)
+            s, e, fs, fe = td.find_cycle(t * self.NS, lat, lon)
             self.assertTrue(fs and fe, "%s: expected the antitransit rule at both ends" % d)
-            for edge in (s, e):
+            for edge in (s / self.NS, e / self.NS):
                 self.assertLess(abs(edge - self.lowest_sun(edge, lat, lon)), 150,
                                 "%d-%d-%d: midnight is not where the Sun is lowest" % (y, m, d))
-            self.assertLess(abs((e - s) - DAY), 20 * 60)
+            self.assertLess(abs((e - s) / self.NS - DAY), 20 * 60)
+
+    def test_polar_clock_is_also_continuous_and_exact(self):
+        lat, lon, name = TROMSO
+        t = int(dt.datetime(2026, 12, 21, 12, tzinfo=dt.timezone.utc).timestamp())
+        s, e, _, _ = td.find_cycle(t * self.NS, lat, lon)
+        tz = ZoneInfo(name)
+        at = lambda x: td.true_clock(x // self.NS, x % self.NS, lat, lon, tz)
+        self.assertEqual((at(s).naive.hour, at(s).naive.minute, at(s).naive.second, at(s).nsec), (0, 0, 0, 0))
+        last = at(e - 1)
+        self.assertEqual((last.naive.hour, last.naive.minute, last.naive.second, last.nsec), (23, 59, 59, 999999999))
 
     def test_polar_transition_days_never_run_backwards(self):
         lat, lon, tz = TROMSO
         prev = None
         t0 = int(dt.datetime(2026, 11, 1, tzinfo=dt.timezone.utc).timestamp())
         for i in range(120 * 24):
-            t = t0 + i * 3600
+            t = (t0 + i * 3600) * self.NS
             s, e, _, _ = td.find_cycle(t, lat, lon)
             self.assertTrue(s <= t < e)
             if prev is not None:
-                self.assertGreaterEqual(s, prev - 1)
+                self.assertGreaterEqual(s, prev - self.NS)
             prev = s
 
     def test_normal_latitudes_do_not_use_the_antitransit_rule(self):
-        s, e, fs, fe = td.find_cycle(1796652872, NYC[0], NYC[1])
+        s, e, fs, fe = td.find_cycle(1796652872 * self.NS, NYC[0], NYC[1])
         self.assertFalse(fs or fe)
 
 
@@ -406,16 +469,40 @@ class CLI(unittest.TestCase):
         true_s = int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3])
         civil_s = 9 * 3600 + 14 * 60 + 32
         shown = (1 if m[4] == "+" else -1) * (int(m[5]) * 60 + int(m[6])) * 60
-        self.assertLessEqual(abs((true_s - civil_s) - shown), 30)
+        self.assertLessEqual(abs((true_s - civil_s) - shown), 31)
 
     # -- GNU date parity of instant handling --------------------------------------------
     def test_epoch_roundtrip_matches_gnu_date(self):
+        """%s is the real Unix time, so it matches date exactly for any way of spelling an instant."""
         self.configure()
         for spec in ("@0", "@1796652872", "@1800000000.123456789", "@-86400", "@1767225599"):
-            want = subprocess.run(["date", "-d", spec, "+%s.%N"], capture_output=True, text=True,
+            want = subprocess.run(["date", "-d", spec, "+%s"], capture_output=True, text=True,
                                   env=dict(self.env, TZ="UTC")).stdout.strip()
-            got = self.run_cli("-d", spec, "+%s.%N", check=0).stdout.strip()
+            got = self.run_cli("-d", spec, "+%s", check=0).stdout.strip()
             self.assertEqual(got, want, spec)
+
+    def test_fractional_seconds_are_the_true_clocks(self):
+        self.configure()
+        def tod(spec):
+            h, m, sec = self.run_cli("-d", spec, "+%H:%M:%S.%N", check=0).stdout.strip().split(":")
+            return int(h) * 3600 + int(m) * 60 + float(sec)
+        a, b = tod("@1796652872.000000000"), tod("@1796652872.500000000")
+        self.assertAlmostEqual(b - a, 0.5, delta=0.001)      # true time advances ~in step with real time
+        self.assertRegex(self.run_cli("-d", "@1796652872.25", "+%S.%3N", check=0).stdout, r"^\d\d\.\d{3}\n$")
+
+    def test_clock_never_steps_at_midnight_via_the_cli(self):
+        """Sweep real time across a true midnight with the CLI: readings advance smoothly 23:59:59.x -> 00:00:00.x."""
+        self.configure()
+        lat, lon = 40.7128, -74.0060
+        end = td.find_cycle(1796652872 * td.NS, lat, lon)[1]
+        out = []
+        for k in (-1, 0, 1):
+            t_ns = end + k * 10 ** 8                           # +/- 100 ms
+            s2, n2 = divmod(t_ns, td.NS)
+            out.append(self.run_cli("-d", "@%d.%09d" % (s2, n2), "+%H:%M:%S.%3N", check=0).stdout.strip())
+        self.assertEqual(out[0][:9], "23:59:59.")
+        self.assertEqual(out[1], "00:00:00.000")
+        self.assertEqual(out[2][:9], "00:00:00.")
 
     def test_gnu_date_strings_are_understood(self):
         self.configure()
@@ -658,11 +745,14 @@ class CLI(unittest.TestCase):
     def test_show_solar(self):
         self.configure()
         r = self.run_cli("--show-solar", "-d", "2026-12-07 12:00", check=0).stdout
-        for label in ("Sunrise:", "Sunset:", "Solar noon:", "True midnight:", "Offset:", "Day length:"):
+        for label in ("Sunrise:", "Sunset:", "Solar noon:", "True midnight:", "Offset:", "Day length:",
+                      "True second:", "Offset drift:"):
             self.assertIn(label, r)
+        self.assertRegex(r, r"True second:\s+(0\.9|1\.0)\d+ real seconds")
+        self.assertRegex(r, r"Offset drift:\s+[+-]\d+ s over the true day")
         self.assertRegex(r, r"Sunrise:\s+0[67]:\d\d:\d\d EST")
         self.assertRegex(r, r"Sunset:\s+16:\d\d:\d\d EST")
-        self.assertRegex(r, r"Offset:\s+\+0:\d\d:\d\d\s+\(true clock runs ahead of EST\)")
+        self.assertRegex(r, r"Offset:\s+\+0:\d\d:\d\d at solar noon\s+\(true clock runs ahead of EST\)")
         # The offset reported must be consistent with the default output.
         off = re.search(r"Offset:\s+\+(\d+):(\d\d):(\d\d)", r)
         secs = int(off[1]) * 3600 + int(off[2]) * 60 + int(off[3])

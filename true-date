@@ -1,14 +1,44 @@
 #!/usr/bin/env python3
 """true-date - GNU `date`, but on a "true midnight" clock.
 
-0:00 on the true clock is the exact midpoint between a sunset and the next
-sunrise at your location. Seconds are ordinary seconds. The clock steps once
-per day: at each true midnight it re-anchors to 0:00:00 (skipping or repeating
-a few seconds, since days between true midnights are not exactly 24 h long).
+On the true clock, 0:00 is the exact midpoint between a sunset and the next
+sunrise at your location.
 
-Everything is computed offline from latitude/longitude. Dates are parsed by
-the system's GNU `date`, so -d/-f/-r accept exactly what `date` accepts.
-Single file, standard library only, Python 3.9+.
+How time is kept
+  A "true day" is the span from one true midnight to the next. It is not
+  exactly 24 h long (it is within about a minute of it all year at mid
+  latitudes), so each true day is SCALED, linearly, onto exactly 24 h:
+
+      true time of day = 24 h * (now - last true midnight)
+                               / (length of this true day)
+
+  Consequences:
+    * The clock is continuous and monotonic. It never steps, so nothing is
+      repeated or skipped at the day boundary: true midnight reads exactly
+      00:00:00.000000000 and the instant before it reads 23:59:59.999999999.
+    * A true second is a hair longer or shorter than a real second (typically
+      about 0.03%, i.e. a few tenths of a millisecond). The scaling is applied to
+      the whole day evenly, so the offset from civil time drifts smoothly
+      instead of jumping.
+    * The date changes at the same instant the clock reads 00:00:00.
+    * A program that samples once per real second will see a displayed second
+      repeat (long day) or be skipped (short day) about as many times a day as
+      the true day is seconds away from 24 h (typically a few dozen), spread
+      evenly through the day and not tied to midnight. The clock itself never
+      jumps. Midnights are kept at nanosecond precision so this holds even for
+      samples taken exactly on whole seconds.
+
+  Polar day and night: when the Sun does not rise or set, true midnight is the
+  solar antitransit instead (the moment the Sun is at its lowest).
+
+Implementation notes
+  * Sunrise and sunset are computed offline from latitude/longitude (NOAA solar
+    equations; Sun's upper limb at the horizon with refraction).
+  * Dates are parsed by the system's GNU `date`, so -d/-f/-r accept exactly what
+    `date` accepts. Formatting uses a GNU-compatible strftime (C-locale names).
+  * In formats, %Z is TRUE, %z is the true clock's offset from UTC, %N is the
+    true clock's fractional second, and %s is the real Unix time.
+  * Single file, standard library only, Python 3.9+.
 """
 
 import datetime as dt
@@ -29,6 +59,8 @@ __version__ = "1.0.0"
 PROG = "true-date"
 
 DAY = 86400
+NS = 10 ** 9                      # nanoseconds per second
+NS_DAY = DAY * NS
 RAD = math.pi / 180.0
 SUN_ALTITUDE_DEG = -0.833          # upper limb at the horizon, with refraction
 EPOCH = dt.datetime(1970, 1, 1)
@@ -113,33 +145,31 @@ def antitransit(k, lat, lon):
     return t
 
 
-def _round_sec(x):
-    return int(math.floor(x + 0.5))
-
-
-def midnights_around(sec, lat, lon):
-    """Sorted true midnights around `sec` as [(unix_sec_int, fallback_bool)].
-    Normal case: midpoint of sunset and the next sunrise. If the Sun doesn't
-    set or rise (polar day/night): the solar antitransit instead."""
-    idx = math.floor(sec / DAY)
+def midnights_around(t_ns, lat, lon):
+    """Sorted true midnights around the instant `t_ns` (Unix nanoseconds) as
+    [(unix_ns_int, fallback_bool)]. Normal case: midpoint of sunset and the
+    next sunrise. If the Sun doesn't set or rise (polar day/night): the solar
+    antitransit instead. Midnights are kept to the nanosecond (not rounded to a
+    whole second) so the day's scaling has no special phase at whole seconds."""
+    idx = math.floor(t_ns / NS_DAY)
     days = [(k, solar_day(k, lat, lon)) for k in range(idx - 2, idx + 3)]
     out = []
     for (ka, a), (_, b) in zip(days, days[1:]):
         if a["set"] is not None and b["rise"] is not None:
-            out.append((_round_sec((a["set"] + b["rise"]) / 2), False))
+            out.append((int(round((a["set"] + b["rise"]) / 2 * NS)), False))
         else:
-            out.append((_round_sec(antitransit(ka, lat, lon)), True))
+            out.append((int(round(antitransit(ka, lat, lon) * NS)), True))
     return out
 
 
-def find_cycle(sec, lat, lon):
-    """The true day containing integer second `sec`: (start, end, start_fb, end_fb)."""
-    mids = midnights_around(sec, lat, lon)
+def find_cycle(t_ns, lat, lon):
+    """The true day containing instant `t_ns`: (start_ns, end_ns, start_fb, end_fb)."""
+    mids = midnights_around(t_ns, lat, lon)
     for (a, fa), (b, fb) in zip(mids, mids[1:]):
-        if a <= sec < b:
+        if a <= t_ns < b:
             return a, b, fa, fb
-    start = (sec // DAY) * DAY                        # unreachable in practice
-    return start, start + DAY, True, True
+    start = (t_ns // NS_DAY) * NS_DAY                 # unreachable in practice
+    return start, start + NS_DAY, True, True
 
 
 # =============================================================================
@@ -149,29 +179,32 @@ def find_cycle(sec, lat, lon):
 def true_clock(sec, nsec, lat, lon, tz):
     """Map a real instant (unix `sec` + `nsec`) to true-clock wall fields.
 
-    elapsed = real seconds since the last true midnight (so seconds are
-    standard length). The calendar date is the civil date of the middle of
-    that true day, so it rolls over at true midnight. If a true day runs a few
-    seconds past 24 h, the surplus shows as 00:00:0x of the next date, then the
-    clock re-anchors (the daily step)."""
-    start, end, fb_s, fb_e = find_cycle(sec, lat, lon)
-    mid = (start + end) // 2
-    date = dt.datetime.fromtimestamp(mid, tz).date()
-    elapsed = sec - start
-    if elapsed >= DAY:
-        elapsed -= DAY
-        date += dt.timedelta(days=1)
-    naive = dt.datetime.combine(date, dt.time()) + dt.timedelta(seconds=elapsed)
+    The true day containing the instant is scaled linearly onto exactly 24 h
+    (integer nanosecond arithmetic, so it is exact and monotonic):
+
+        true_ns = (now - day_start) * 24 h // (day_end - day_start)
+
+    The calendar date is the civil date of the middle of that true day, so it
+    changes at the very instant the clock wraps from 23:59:59.999... to 00:00:00.
+
+    Returns fields for formatting plus `civil_offset`: true time minus civil time
+    in `tz` in seconds, wrapped to [-12 h, +12 h). It varies continuously."""
+    t_ns = sec * NS + nsec
+    start, end, fb_s, fb_e = find_cycle(t_ns, lat, lon)
+    date = dt.datetime.fromtimestamp((start + end) // 2 // NS, tz).date()
+    true_ns = (t_ns - start) * NS_DAY // (end - start)          # 0 <= true_ns < 24 h
+    true_sec, true_nsec = divmod(true_ns, NS)
+    naive = dt.datetime.combine(date, dt.time()) + dt.timedelta(seconds=true_sec)
 
     utc_naive = EPOCH + dt.timedelta(seconds=sec)
     civil = dt.datetime.fromtimestamp(sec, tz)
-    civil_naive = civil.replace(tzinfo=None)
-    utc_offset = int(round((naive - utc_naive).total_seconds()))
-    diff = (naive - civil_naive).total_seconds()
-    civil_offset = int(round(((diff + DAY / 2) % DAY) - DAY / 2))   # in [-12h, +12h)
-    return SimpleNamespace(naive=naive, nsec=nsec, epoch=sec,
+    frac = (true_nsec - nsec) / NS
+    utc_offset = int(round((naive - utc_naive).total_seconds() + frac))
+    diff = (naive - civil.replace(tzinfo=None)).total_seconds() + frac
+    civil_offset = ((diff + DAY / 2) % DAY) - DAY / 2               # in [-12h, +12h)
+    return SimpleNamespace(naive=naive, nsec=true_nsec, epoch=sec,
                            utc_offset=utc_offset, civil_offset=civil_offset,
-                           zone_abbr=civil.tzname() or "", start=start, end=end,
+                           zone_abbr=civil.tzname() or "", start_ns=start, end_ns=end,
                            fallback=fb_s or fb_e)
 
 
@@ -777,12 +810,14 @@ HELP = """\
 Usage: true-date [OPTION]... [+FORMAT]
 
 Like GNU date, but on a "true midnight" clock: 0:00 is the exact midpoint
-between sunset and sunrise at your location. Seconds are normal length; the
-clock steps once per day, at true midnight. Dates are parsed by the system's
-GNU date, so -d/-f/-r accept anything date does.
+between sunset and sunrise at your location. Each true day (true midnight to
+true midnight) is scaled to exactly 24 hours, so the clock is smooth and
+monotonic: it never steps, and nothing is repeated or skipped at midnight. A
+true second differs from a real second by only a few tenths of a millisecond.
+Dates are parsed by the system's GNU date, so -d/-f/-r accept anything date does.
 
 Default output looks like:
-  Mon Dec  7 09:27:02 TRUE 2026 | +0:13 EST
+  Mon Dec  7 09:26:51 TRUE 2026 | +0:12 EST
 where the part after '|' is how far the true clock runs ahead (+) or behind (-)
 civil time, and the civil timezone of your configured location.
 
@@ -819,7 +854,8 @@ FORMAT controls the output exactly as in GNU date (all of %a %A %b %B %c %C %d
 %D %e %F %g %G %h %H %I %j %k %l %m %M %n %N %p %P %r %R %s %S %t %T %u %U %V
 %w %W %x %X %y %Y %z %:z %::z %:::z %Z %%, with the _ - 0 ^ # flags and
 widths). Names are in English, like LC_ALL=C date. On this clock %Z is 'TRUE',
-%z is the true clock's offset from UTC, and %s is the real Unix time.
+%z is the true clock's offset from UTC, %N is the true clock's fractional
+second, and %s is the real Unix time.
 
 Location is read from {config}
 """
@@ -875,8 +911,9 @@ def format_offset(seconds):
 
 
 def format_offset_hms(seconds):
-    sign = "-" if seconds < 0 else "+"
-    a = abs(int(seconds))
+    whole = int(round(seconds))
+    sign = "-" if whole < 0 else "+"
+    a = abs(whole)
     return "%s%d:%02d:%02d" % (sign, a // 3600, (a % 3600) // 60, a % 60)
 
 
@@ -904,7 +941,8 @@ def solar_report(sec, lat, lon, tz, tzname):
     if day is None:
         day = solar_day(k0, lat, lon)
     noon = int(round(day["noon"]))
-    start, end, fb_s, fb_e = find_cycle(noon, lat, lon)
+    start_ns, end_ns, fb_s, fb_e = find_cycle(noon * NS, lat, lon)
+    start, end = int(round(start_ns / NS)), int(round(end_ns / NS))
     tt = true_clock(noon, 0, lat, lon, tz)
     abbr = _civil(noon, tz).tzname()
 
@@ -938,13 +976,17 @@ def solar_report(sec, lat, lon, tz, tzname):
     tag = lambda fb: "  (solar antitransit)" if fb else ""
     lines.append("True midnight:  %s%s   <- this true day began" % (_civil_str(start, tz), tag(fb_s)))
     lines.append("                %s%s   <- the next begins" % (_civil_str(end, tz), tag(fb_e)))
-    cycle = end - start
+    cycle = (end_ns - start_ns) / NS                      # real seconds in this true day
     delta = cycle - DAY
-    lines.append("True day:       %dh %02dm %02ds long (%+d s vs 24 h)" % (
-        cycle // 3600, (cycle % 3600) // 60, cycle % 60, delta))
+    whole = int(round(cycle))
+    lines.append("True day:       %dh %02dm %02ds long (%+.0f s vs 24 h), scaled to exactly 24 h" % (
+        whole // 3600, (whole % 3600) // 60, whole % 60, delta))
+    lines.append("True second:    %.6f real seconds (the true clock runs %s)" % (
+        cycle / DAY, "slow" if delta > 0 else "fast" if delta < 0 else "in step"))
     direction = "ahead of" if tt.civil_offset >= 0 else "behind"
-    lines.append("Offset:         %s  (true clock runs %s %s)" % (
+    lines.append("Offset:         %s at solar noon  (true clock runs %s %s)" % (
         format_offset_hms(tt.civil_offset), direction, abbr))
+    lines.append("Offset drift:   %+.0f s over the true day (smooth, never a step)" % (-delta))
     return lines
 
 
@@ -1083,7 +1125,7 @@ def run(argv):
             continue
         try:
             tt = true_clock(sec, nsec, lat, lon, tz)
-            fields = make_fields(tt.naive, nsec, tt.utc_offset, "TRUE", sec)
+            fields = make_fields(tt.naive, tt.nsec, tt.utc_offset, "TRUE", sec)
         except (OverflowError, ValueError, OSError):
             raise UserError("date out of range")
         text = gnu_strftime(fmt, fields)
