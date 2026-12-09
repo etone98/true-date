@@ -1,4 +1,4 @@
-# true-date
+# true-date-cli
 
 **GNU `date`, on a true-midnight clock.**
 
@@ -56,8 +56,8 @@ Developed and tested on Linux with Python 3.12. On macOS, install GNU coreutils 
 ### From a clone
 
 ```bash
-git clone https://github.com/etone98/true-date.git
-cd true-date
+git clone https://github.com/etone98/true-date-cli.git
+cd true-date-cli
 make install              # installs to ~/.local/bin/true-date
 ```
 
